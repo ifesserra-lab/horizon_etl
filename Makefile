@@ -30,7 +30,7 @@ PREFECT_DB_SERVICE ?= database
 	db-clean db-init db-ensure db-reset db-save-ids restore-weekly seal-weekly purge-history-plan purge-history-verify \
 	prefect-server prefect-stop prefect-status \
 	pipeline pipeline-log weekly-flows full-refresh \
-	ingest-sigpesq extract-project-files \
+	ingest-sigpesq extract-project-files ocr-model \
 	ingest-lattes-download ingest-lattes-projects ingest-lattes-full compare-lattes-conversion \
 	sync-cnpq \
 	export-canonical parquet-archive export-knowledge-areas-mart export-initiatives-analytics-mart export-people-graph export-collaboration-graph export-researchers-collaboration-graph export-outside-ifes-collaboration-graph export-null-researchers-collaboration-graph export-students-collaboration-graph export-rg-membership-manifest \
@@ -175,8 +175,13 @@ ingest-sigpesq: prefect-server ## Ingest all SigPesq reports (groups, projects, 
 # pulam o que já existe, então uma nova execução só paga pelo que falta.
 # Exige MISTRAL_KEY no .env.
 # Use PROJECT_FILES_LIMIT=5 para um teste barato.
-extract-project-files: prefect-server ## Baixa os PDFs dos projetos e extrai PJ_*.json via Mistral (sob demanda)
+# PDFs escaneados: OCR pago (Mistral) e, se falhar, OCR local (spec 045; modelo
+# via `make ocr-model`; ordem em SIGPESQ_OCR_ORDER).
+extract-project-files: prefect-server ## Baixa os PDFs dos projetos e extrai PJ_*.json via Mistral, com OCR local de reserva para escaneados (sob demanda)
 	@$(FLOW_PYTHON) app.py extract_project_files "$(PROJECT_FILES_LIMIT)"
+
+ocr-model: ## Pull the local OCR model used by the project-files extraction (OCRia-nano 1.0.0, about 60 MB, once)
+	@.venv/bin/lit models pull ocria-nano@1.0.0
 
 ingest-lattes-download: prefect-server ## Download Lattes curricula from the CNPq API (env HORIZON_LATTES_SAMPLE=N downloads only N for a measurement run; EARLY_STOP / LATTES_STOP_AFTER / LATTES_RETRY_WORKERS / LATTES_RETRY_PAUSE_MIN)
 	@$(PORTAL_STOP_ENV) $(FLOW_PYTHON) -m src.flows.lattes.download

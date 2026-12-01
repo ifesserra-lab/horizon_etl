@@ -111,6 +111,30 @@ jobs:
           .venv/bin/python -m pip install --upgrade pip
           .venv/bin/pip install -r requirements.txt
 
+      # Spec 045: model of the local OCR fallback (OCRia-nano, about 60 MB).
+      # Restored from the cache; pulled only on a miss. Never fails the run:
+      # without the model the extraction counts scans as "local OCR unavailable".
+      - name: Restore the local OCR model
+        id: ocr-model
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/liteparse/models
+          key: liteparse-ocria-nano-1.0.0
+
+      - name: Pull the local OCR model
+        id: ocr-pull
+        if: steps.ocr-model.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: .venv/bin/lit models pull ocria-nano@1.0.0 --quiet
+
+      - name: Save the local OCR model
+        if: steps.ocr-pull.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/liteparse/models
+          key: liteparse-ocria-nano-1.0.0
+
       # Spec 039: the only browser of the weekly. The SigPesq agent opens it
       # through Playwright (the Lattes download, spec 043, uses the CNPq API and
       # needs no browser); no apt/snap Chromium is installed, so a Snap Store
