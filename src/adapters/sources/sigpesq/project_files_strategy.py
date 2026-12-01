@@ -141,6 +141,13 @@ STALE_LIBRARY_HELP = (
     '"from agent_sigpesq.extraction import ProjectExtractor"'
 )
 
+# The local OCR fallback (spec 045) is optional at runtime: without liteparse or
+# its model, scans are counted as "local OCR unavailable" instead of failing.
+LOCAL_OCR_HELP = (
+    "Local OCR fallback for scans (optional): liteparse is in requirements.txt;\n"
+    "pull its model once with `make ocr-model`.\n"
+)
+
 MISSING_EXTRACTION_DEPS_HELP = (
     "The Mistral extraction dependencies are missing.\n"
     "agent_sigpesq itself is fine -- only the [extract] extra was not installed.\n"
@@ -153,7 +160,8 @@ MISSING_EXTRACTION_DEPS_HELP = (
     "Then confirm:\n"
     "\n"
     "  .venv/bin/python -c "
-    '"from agent_sigpesq.extraction import ProjectExtractor"'
+    '"from agent_sigpesq.extraction import ProjectExtractor"\n'
+    "\n" + LOCAL_OCR_HELP
 )
 
 

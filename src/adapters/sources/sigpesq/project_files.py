@@ -3,8 +3,9 @@
 Two stages, both talking to external systems:
 
   1. download  -- Playwright against the SigPesq portal, one PDF per project
-  2. extract   -- Mistral (local PDF text first, OCR only when needed) turning
-                  each PDF into the structured JSON that ``enrich_projects``
+  2. extract   -- Mistral chat (embedded text first; scans go to paid OCR with a
+                  local OCR fallback; ``.docx`` is read directly) turning each
+                  document into the structured JSON that ``enrich_projects``
                   consumes from ``data/exports/project_sigpesq_files_json/``
 
 Both stages are RESUMABLE and skip what already exists. That is the whole point:
@@ -28,6 +29,26 @@ from src.adapters.sources.sigpesq.adapter import (
     _SIGPESQ_429_WAIT_SECONDS,
     _SIGPESQ_MAX_RETRIES,
     SigPesqAdapter,
+)
+from src.adapters.sources.sigpesq.local_ocr import LiteParseOcrEngine
+from src.adapters.sources.sigpesq.project_extractor import (
+    MistralOcrEngine,
+    build_resilient_extractor,
+    sniff_document,
+)
+from src.core.logic.project_text_source import (
+    KIND_DOCX,
+    KIND_PDF,
+    ORDER_LOCAL_FIRST,
+    OUTCOME_CHAT_ERROR,
+    OUTCOME_NO_TEXT,
+    OUTCOME_PLACEHOLDER,
+    OUTCOME_UNSUPPORTED,
+    ExtractionStats,
+    NoText,
+    PaidOcrBreaker,
+    parse_local_ocr_timeout,
+    parse_ocr_order,
 )
 
 DEFAULT_PDF_ROOT = "data/raw/sigpesq_project_files"
@@ -70,7 +91,7 @@ class SigPesqProjectFilesAdapter(SigPesqAdapter):
         )
 
         self._validate_environment()
-        before = self._count_pdfs()
+        before = self._count_files()
         logger.info(
             "Downloading project PDFs into {} ({} already present)",
             self.pdf_dir,
@@ -117,7 +138,7 @@ class SigPesqProjectFilesAdapter(SigPesqAdapter):
             )
             break
 
-        after = self._count_pdfs()
+        after = self._count_files()
         stats = {"pdfs_before": before, "pdfs_after": after, "new": after - before}
         # Per-outcome counts: they are what tells "this project has no attachment"
         # apart from "the portal changed and we could not read the page".
@@ -127,7 +148,7 @@ class SigPesqProjectFilesAdapter(SigPesqAdapter):
 
     # ------------------------------------------------------------------ stage 2
     def extract_json(self, force: bool = False, limit=None) -> dict:
-        """Extracts each PDF into ``PJ_<code>.json``, skipping existing ones.
+        """Extracts each document into ``PJ_<code>.json``, skipping existing ones.
 
         Skipping is what keeps this affordable: only documents without a JSON
         cost an API call. Before paying, each pending document is looked up in
@@ -135,25 +156,26 @@ class SigPesqProjectFilesAdapter(SigPesqAdapter):
         corpus): an archived copy is restored locally instead of re-extracting.
         ``force=True`` re-extracts everything, bypassing both the local skip
         and the archive reuse.
-        """
-        pdfs = sorted(glob.glob(os.path.join(self.pdf_dir, "*.pdf")))
-        if limit is not None:
-            pdfs = pdfs[:limit]
 
-        stats = {
-            "pdfs": len(pdfs),
-            "extracted": 0,
-            "skipped": 0,
-            "reused": 0,
-            "errors": 0,
-        }
-        if not pdfs:
-            logger.warning("No PDFs in {} — run the download stage first", self.pdf_dir)
-            return stats
+        Every regular file in the folder is considered, classified by CONTENT
+        (never by extension) and counted under exactly one outcome (spec 045).
+        Scans fall back to a local OCR when the paid one fails. Returns the
+        statistics dict of ``ExtractionStats``; nothing here logs document text.
+        """
+        files = self._list_files()
+        if limit is not None:
+            files = files[:limit]
+
+        stats = ExtractionStats(files=len(files))
+        if not files:
+            logger.warning(
+                "No files in {} — run the download stage first", self.pdf_dir
+            )
+            return stats.as_dict()
 
         pending = [
             p
-            for p in pdfs
+            for p in files
             if force
             or not os.path.exists(
                 os.path.join(
@@ -161,15 +183,15 @@ class SigPesqProjectFilesAdapter(SigPesqAdapter):
                 )
             )
         ]
-        stats["skipped"] = len(pdfs) - len(pending)
+        stats.skipped = len(files) - len(pending)
         logger.info(
-            "{} PDFs | {} already extracted (skipped) | {} to extract",
-            len(pdfs),
-            stats["skipped"],
+            "{} files | {} already extracted (skipped) | {} to extract",
+            len(files),
+            stats.skipped,
             len(pending),
         )
         if not pending:
-            return stats
+            return self._finish(stats)
 
         # Reuse pass (feature 013): the previous run's archive may already
         # hold the extracted document. Restoring it costs nothing, so it runs
@@ -184,42 +206,137 @@ class SigPesqProjectFilesAdapter(SigPesqAdapter):
                 finally:
                     archive.close()
 
-        if not still_pending:
-            logger.info("Extraction finished: {}", stats)
-            return stats
+        # Content sniff (first bytes only): legacy .doc and unknown files are
+        # reported by name and need neither extractor nor API key.
+        extractable = []
+        for path in still_pending:
+            kind = sniff_document(path)
+            if kind in (KIND_PDF, KIND_DOCX):
+                extractable.append(path)
+                continue
+            stats.record_outcome(OUTCOME_UNSUPPORTED)
+            logger.warning(
+                "{} unsupported type ({}); not extracted", os.path.basename(path), kind
+            )
+
+        if not extractable:
+            return self._finish(stats)
 
         # Imported only when there is work to do, for two reasons: it pulls the
         # optional [extract] dependencies, and it raises without MISTRAL_KEY. A
         # machine with neither can still run this phase as a no-op.
         extractor = self._build_extractor()
 
-        for index, pdf in enumerate(still_pending, 1):
-            stem = os.path.splitext(os.path.basename(pdf))[0]
-            out_path = os.path.join(self.json_dir, f"{stem}.json")
-            try:
-                projeto = extractor.extract_project(pdf)
-            except Exception as exc:  # one bad PDF must not sink the batch
-                logger.warning(
-                    "[{}/{}] {} FAILED: {}", index, len(still_pending), stem, exc
-                )
-                stats["errors"] += 1
-                continue
-            data = projeto.model_dump(by_alias=True)
-            with open(out_path, "w", encoding="utf-8") as handle:
-                json.dump(data, handle, ensure_ascii=False, indent=2)
-            stats["extracted"] += 1
-            missing = (data.get("_meta") or {}).get("campos_ausentes") or []
-            logger.info(
-                "[{}/{}] {} -> {}{}",
-                index,
-                len(still_pending),
-                stem,
-                os.path.basename(out_path),
-                f" (campos ausentes: {', '.join(missing)})" if missing else "",
+        order, bad_order = parse_ocr_order(os.getenv("SIGPESQ_OCR_ORDER"))
+        if bad_order:
+            logger.warning(
+                "SIGPESQ_OCR_ORDER='{}' is not mistral-first or local-first; "
+                "using mistral-first",
+                os.getenv("SIGPESQ_OCR_ORDER"),
             )
+        timeout, bad_timeout = parse_local_ocr_timeout(
+            os.getenv("SIGPESQ_LOCAL_OCR_TIMEOUT")
+        )
+        if bad_timeout:
+            logger.warning(
+                "SIGPESQ_LOCAL_OCR_TIMEOUT='{}' is not a number of seconds above "
+                "zero; using {:g}",
+                os.getenv("SIGPESQ_LOCAL_OCR_TIMEOUT"),
+                timeout,
+            )
+        breaker = PaidOcrBreaker()
+        paid_engine = MistralOcrEngine(extractor)
+        local_engine = LiteParseOcrEngine(timeout)
+        engines = (
+            [local_engine, paid_engine]
+            if order == ORDER_LOCAL_FIRST
+            else [paid_engine, local_engine]
+        )
+        if hasattr(extractor, "configure"):
+            extractor.configure(engines, breaker)
 
-        logger.info("Extraction finished: {}", stats)
-        return stats
+        total = len(extractable)
+        breaker_logged = False
+        try:
+            for index, path in enumerate(extractable, 1):
+                stem = os.path.splitext(os.path.basename(path))[0]
+                self._extract_one(extractor, path, index, total, stem, stats)
+                if breaker.open and not breaker_logged:
+                    breaker_logged = True
+                    logger.warning(
+                        "paid OCR rate limited (HTTP 429): skipping paid OCR for "
+                        "the rest of this run"
+                    )
+        finally:
+            local_engine.close()
+
+        return self._finish(stats)
+
+    def _extract_one(self, extractor, path, index, total, stem, stats) -> None:
+        """Extracts one document and counts it under exactly one outcome."""
+        extractor.last_text = None
+        out_path = os.path.join(self.json_dir, f"{stem}.json")
+        try:
+            projeto = extractor.extract_project(path)
+        except NoText as exc:
+            stats.record_failures(exc.failures)
+            stats.record_outcome(exc.kind)
+            if exc.kind == OUTCOME_PLACEHOLDER:
+                logger.info(
+                    '[{}/{}] {} placeholder ("arquivo anexado no projeto"); '
+                    "not an error",
+                    index,
+                    total,
+                    stem,
+                )
+            elif exc.kind == OUTCOME_NO_TEXT:
+                logger.warning(
+                    "[{}/{}] {} no usable text ({})",
+                    index,
+                    total,
+                    stem,
+                    ", ".join(exc.failures) or "no engine produced text",
+                )
+            else:
+                logger.warning("[{}/{}] {} {}", index, total, stem, exc.kind)
+            return
+        except Exception as exc:  # one bad document must not sink the batch
+            last = getattr(extractor, "last_text", None)
+            if last is not None:
+                stats.record_failures(last.failures)
+            stats.record_outcome(OUTCOME_CHAT_ERROR)
+            logger.warning(
+                "[{}/{}] {} chat step FAILED: {}",
+                index,
+                total,
+                stem,
+                type(exc).__name__,
+            )
+            return
+
+        data = projeto.model_dump(by_alias=True)
+        with open(out_path, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, ensure_ascii=False, indent=2)
+        meta = data.get("_meta") or {}
+        stats.record_extracted(meta.get("fonte_texto"))
+        last = getattr(extractor, "last_text", None)
+        if last is not None:
+            stats.record_failures(last.failures)
+        missing = meta.get("campos_ausentes") or []
+        logger.info(
+            "[{}/{}] {} -> {} [{}]{}",
+            index,
+            total,
+            stem,
+            os.path.basename(out_path),
+            meta.get("fonte_texto") or "unknown",
+            f" (campos ausentes: {', '.join(missing)})" if missing else "",
+        )
+
+    def _finish(self, stats: ExtractionStats) -> dict:
+        result = stats.as_dict()
+        logger.info("Extraction finished: {}", result)
+        return result
 
     # --------------------------------------------------- archive reuse helpers
     def _open_previous_archive(self):
@@ -243,7 +360,7 @@ class SigPesqProjectFilesAdapter(SigPesqAdapter):
             )
             return None
 
-    def _reuse_from_archive(self, archive, pending, stats):
+    def _reuse_from_archive(self, archive, pending, stats: ExtractionStats):
         """Restores archived documents for pending stems; returns the rest.
 
         Matching is exactly ``project_sigpesq_files_json/<stem>.json`` — the
@@ -276,12 +393,12 @@ class SigPesqProjectFilesAdapter(SigPesqAdapter):
             out_path = os.path.join(self.json_dir, f"{stem}.json")
             with open(out_path, "w", encoding="utf-8") as handle:
                 json.dump(document, handle, ensure_ascii=False, indent=2)
-            stats["reused"] += 1
+            stats.reused += 1
             logger.info("Reused archived document for {} (no extraction call)", stem)
-        if stats["reused"]:
+        if stats.reused:
             logger.info(
                 "{} documents restored from the export archive",
-                stats["reused"],
+                stats.reused,
             )
         return still_pending
 
@@ -297,27 +414,25 @@ class SigPesqProjectFilesAdapter(SigPesqAdapter):
             logger.error(MISSING_EXTRACTION_DEPS_HELP)
             raise ImportError(MISSING_EXTRACTION_DEPS_HELP) from exc
 
-        # Defensive: patch finalize so 'financiamento.moeda: None' doesn't fail Pydantic
-        if hasattr(ProjectExtractor, "finalize"):
-            orig_finalize = ProjectExtractor.finalize
-
-            def _safe_finalize(this, codigo, raw, arquivo, num_pages, source):
-                fin = raw.get("financiamento")
-                if isinstance(fin, dict) and not fin.get("moeda"):
-                    fin["moeda"] = "BRL"
-                return orig_finalize(this, codigo, raw, arquivo, num_pages, source)
-
-            ProjectExtractor.finalize = _safe_finalize
-
+        # The subclass overrides only ``text_for`` and ``finalize`` (the moeda
+        # default that used to be a global monkeypatch); see project_extractor.
+        extractor_class = build_resilient_extractor(ProjectExtractor)
         chat_model = os.getenv("MISTRAL_CHAT_MODEL", "ministral-8b-latest")
         try:
-            return ProjectExtractor(chat_model=chat_model)
+            return extractor_class(chat_model=chat_model)
         except TypeError:
-            return ProjectExtractor()
+            return extractor_class()
 
     # ------------------------------------------------------------------ helpers
-    def _count_pdfs(self) -> int:
-        return len(glob.glob(os.path.join(self.pdf_dir, "*.pdf")))
+    def _list_files(self) -> list:
+        """Every regular file of the raw folder (any extension), sorted."""
+        if not os.path.isdir(self.pdf_dir):
+            return []
+        paths = (os.path.join(self.pdf_dir, n) for n in os.listdir(self.pdf_dir))
+        return sorted(p for p in paths if os.path.isfile(p))
+
+    def _count_files(self) -> int:
+        return len(self._list_files())
 
     def count_documents(self) -> int:
         """How many ``PJ_*.json`` the enrichment phase will find."""

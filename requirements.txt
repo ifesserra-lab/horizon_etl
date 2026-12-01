@@ -32,6 +32,10 @@ python-dotenv>=1.0.0
 # O extra [extract] traz mistralai e pypdf; a extração exige MISTRAL_KEY no .env.
 agent_sigpesq[extract] @ git+https://github.com/ifesserra-lab/sigpesq_agent.git@main
 git+https://github.com/ifesserra-lab/dgp.cnqp_lib.git@v0.5.0
+# liteparse: OCR local de fallback para PDFs escaneados (spec 045). Pacote Apache-2.0;
+# o modelo OCRia-nano-1 tem licenca propria e e baixado a parte (`make ocr-model`).
+# Opcional em tempo de execucao: sem o pacote ou sem o modelo a extracao degrada.
+liteparse==2.21.5
 playwright>=1.40.0
 selenium>=4.0.0
 research-domain @ git+https://github.com/The-Band-Solution/ResearchDomain.git@v0.14.4

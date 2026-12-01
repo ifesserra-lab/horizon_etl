@@ -7,6 +7,7 @@ when a new batch of projects lands. The weekly pipeline stays a pure consumer:
 ``enrich_projects`` just reads whatever JSON is on disk.
 
 Both stages skip what already exists, so a re-run only pays for what is new.
+Scans fall back to a local OCR when the paid one fails (spec 045).
 """
 
 from typing import Optional
@@ -34,6 +35,36 @@ def extract_project_json_task(
     adapter: SigPesqProjectFilesAdapter, force: bool, limit
 ) -> dict:
     return adapter.extract_json(force=force, limit=limit)
+
+
+def log_extraction_summary(logger, extraction: Optional[dict]) -> None:
+    """Logs outcomes, text sources and OCR failures (counts only, never text).
+
+    An ERROR line is raised when an OCR engine is down, even if no document
+    was lost, so an outage cannot hide behind a clean-looking run (spec 045).
+    """
+    if not extraction:
+        return
+    outcomes = extraction.get("outcomes") or {}
+    sources = extraction.get("by_source") or {}
+    failures = extraction.get("ocr_failures") or {}
+    logger.info(f"Extraction outcomes: {outcomes}")
+    logger.info(f"Text sources: {sources}")
+    logger.info(f"OCR failures: {failures}")
+    paid_down = failures.get("paid_ocr_rate_limited", 0) + failures.get(
+        "paid_ocr_error", 0
+    )
+    local_down = failures.get("local_ocr_unavailable", 0)
+    if paid_down > 0:
+        logger.error(
+            f"Paid OCR is failing ({paid_down} failed call(s): rate limit or "
+            "error). Scans depend on the local OCR fallback until it recovers."
+        )
+    if local_down > 0:
+        logger.error(
+            f"Local OCR is unavailable ({local_down} scan(s) could not use it): "
+            "check the liteparse install and the model (make ocr-model)."
+        )
 
 
 @flow(name="Extract SigPesq Project Files", **telegram_flow_state_handlers())
@@ -65,6 +96,7 @@ def extract_project_files_flow(
         logger.info("Extraction stage skipped by request")
     else:
         stats["extraction"] = extract_project_json_task(adapter, force, limit)
+        log_extraction_summary(logger, stats["extraction"])
 
     outcomes = (stats.get("download") or {}).get("outcomes")
     if outcomes:

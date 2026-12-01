@@ -34,6 +34,9 @@ dependencies = [
     "agent-sigpesq[extract] @ git+https://github.com/ifesserra-lab/sigpesq_agent.git@main",
     "dgp-cnpq-lib @ git+https://github.com/ifesserra-lab/dgp.cnqp_lib.git@v0.5.0",
     # Playwright: browser of the SigPesq agent (the Lattes download no longer uses one).
+    # liteparse: OCR local de fallback (spec 045). Pacote Apache-2.0; o modelo
+    # OCRia-nano-1 tem licenca propria (`make ocr-model`). Opcional em runtime.
+    "liteparse==2.21.5",
     "playwright>=1.40.0",
     "selenium>=4.0.0",
     "research-domain @ git+https://github.com/The-Band-Solution/ResearchDomain.git@v0.14.4",
