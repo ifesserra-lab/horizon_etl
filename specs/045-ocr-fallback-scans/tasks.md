@@ -182,6 +182,10 @@ Task: "Edit docs/backlog.md (T046)"
 
 US2 (visibility, also P1) next, then US5 (workflow, P1), then US3, US4, US6, then Polish. Each story ends with its checkpoint green and no regression in the T020 command.
 
+## Follow-up after the first real run
+
+- [X] T052 [US1] Retry the chat step on HTTP 429 with backoff (FR-017): override `extract_fields` in `src/adapters/sources/sigpesq/project_extractor.py` (`CHAT_RETRY_WAITS`, injectable `_sleep`), add the HTTP status to the "chat step FAILED" line in `src/adapters/sources/sigpesq/project_files.py`, and cover retry, give-up and no-retry-on-other-errors in `tests/test_project_extractor.py`
+
 ## Notes
 
 - Never log or write OCR text; logs carry stem, kind, counts and exception class/status only.

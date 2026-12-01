@@ -169,6 +169,7 @@ Resumability, reuse of the stored archive of exports, and the existing cost rule
 - **FR-014**: OCR text MUST be used only as input to the existing chat extraction step; only schema fields and `_meta` are written to exports. The spec and plan MUST note that scans may contain personal data (for example registration forms with CPF and address).
 - **FR-015**: Automated tests MUST NOT call the network or require the OCR model; the OCR engines MUST be replaceable by test doubles.
 - **FR-016**: The placeholder download problem (wrong control picked during download) MUST be recorded as a backlog item and is out of scope for this feature.
+- **FR-017** *(added after the first real run, 2026-12-01)*: The chat step MUST retry a document after an HTTP 429 with increasing waits (15, 30, 60, 120 s), and MUST NOT retry any other error. Evidence: with OCR fixed, scans reached the chat step back to back and 7 of 9 failed with chat 429; one at a time with a 30 s pause, all 9 succeeded. The final failure log line carries the HTTP status.
 
 ### Key Entities
 

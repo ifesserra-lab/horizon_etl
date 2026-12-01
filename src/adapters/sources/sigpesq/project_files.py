@@ -305,12 +305,14 @@ class SigPesqProjectFilesAdapter(SigPesqAdapter):
             if last is not None:
                 stats.record_failures(last.failures)
             stats.record_outcome(OUTCOME_CHAT_ERROR)
+            status = getattr(exc, "status_code", None)
             logger.warning(
-                "[{}/{}] {} chat step FAILED: {}",
+                "[{}/{}] {} chat step FAILED: {}{}",
                 index,
                 total,
                 stem,
                 type(exc).__name__,
+                f" {status}" if status is not None else "",
             )
             return
 

@@ -16,6 +16,7 @@ class and the HTTP status only.
 """
 
 import os
+import time
 import xml.etree.ElementTree as ET
 import zipfile
 from typing import List, Optional, Tuple
@@ -41,6 +42,13 @@ from src.core.logic.project_text_source import (
 from src.core.ports.ocr_engine import OcrFailed, OcrRateLimited, OcrUnavailable
 
 DEFAULT_MIN_PDF_TEXT_CHARS = 400
+
+# Waits (seconds) before each retry of the chat step after an HTTP 429. The
+# project key's chat quota is per request rate: once OCR made scans reach the
+# chat step, consecutive documents got 429 after two calls (measured on
+# 2026-12-01); a 30 s pause was enough. Worst case adds ~3.75 min per document,
+# well inside the phase's 7200 s budget. Any other error is not retried.
+CHAT_RETRY_WAITS: Tuple[float, ...] = (15.0, 30.0, 60.0, 120.0)
 _W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
 
@@ -146,6 +154,8 @@ def build_resilient_extractor(base_class):
         last_text: Optional[TextResult] = None
         _engines: Optional[list] = None
         _breaker: Optional[PaidOcrBreaker] = None
+        chat_retry_waits: Tuple[float, ...] = CHAT_RETRY_WAITS
+        _sleep = staticmethod(time.sleep)
 
         def configure(self, engines, breaker) -> None:
             self._engines = list(engines)
@@ -190,6 +200,27 @@ def build_resilient_extractor(base_class):
             if self._breaker is None:
                 self._breaker = PaidOcrBreaker()
             return resolve_scan_text(path, engines, self._breaker, min_chars)
+
+        def extract_fields(self, codigo, text):
+            """Library chat step, retried with backoff on HTTP 429 only."""
+            waits = tuple(self.chat_retry_waits)
+            for attempt in range(len(waits) + 1):
+                try:
+                    return super().extract_fields(codigo, text)
+                except Exception as exc:
+                    if attempt >= len(waits):
+                        raise
+                    if getattr(exc, "status_code", None) != 429:
+                        raise
+                    wait = waits[attempt]
+                    logger.warning(
+                        "{} chat rate limited (HTTP 429); retry {}/{} in {:.0f}s",
+                        codigo,
+                        attempt + 1,
+                        len(waits),
+                        wait,
+                    )
+                    self._sleep(wait)
 
         def finalize(self, codigo, raw, arquivo, num_pages, source):
             financiamento = raw.get("financiamento")

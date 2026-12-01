@@ -229,3 +229,58 @@ def test_short_docx_is_no_text(tmp_path):
     with pytest.raises(NoText) as info:
         make([paid([GOOD])]).extract_project(path)
     assert info.value.kind == "no_text"
+
+
+# ------------------------------------------------- chat step retry on 429
+class ChatBase:
+    """Mimics the library chat step: extract_project -> extract_fields."""
+
+    def __init__(self, script):
+        self.script = list(script)
+        self.calls = 0
+
+    def extract_fields(self, codigo, text):
+        self.calls += 1
+        item = self.script.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+
+def make_chat(script, waits=(1.0, 2.0, 4.0)):
+    extractor = build_resilient_extractor(ChatBase)(script)
+    extractor.chat_retry_waits = waits
+    extractor.slept = []
+    extractor._sleep = extractor.slept.append
+    return extractor
+
+
+def test_chat_429_is_retried_with_backoff():
+    extractor = make_chat([FakeSDKError(429), FakeSDKError(429), {"ok": 1}])
+    assert extractor.extract_fields("PJ 1", "texto") == {"ok": 1}
+    assert extractor.calls == 3
+    assert extractor.slept == [1.0, 2.0]
+
+
+def test_chat_429_gives_up_after_last_wait():
+    extractor = make_chat([FakeSDKError(429)] * 4)
+    with pytest.raises(FakeSDKError):
+        extractor.extract_fields("PJ 1", "texto")
+    assert extractor.calls == 4
+    assert extractor.slept == [1.0, 2.0, 4.0]
+
+
+def test_chat_other_errors_are_not_retried():
+    extractor = make_chat([FakeSDKError(500), {"ok": 1}])
+    with pytest.raises(FakeSDKError):
+        extractor.extract_fields("PJ 1", "texto")
+    assert extractor.calls == 1
+    assert extractor.slept == []
+
+
+def test_chat_retry_defaults():
+    from src.adapters.sources.sigpesq.project_extractor import CHAT_RETRY_WAITS
+
+    extractor = build_resilient_extractor(ChatBase)([])
+    assert extractor.chat_retry_waits == CHAT_RETRY_WAITS
+    assert all(w > 0 for w in CHAT_RETRY_WAITS)
