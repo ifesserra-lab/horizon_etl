@@ -27,6 +27,16 @@ Measured today:
 
 Candidate local engine: OCRia-nano-1 (LlamaIndex, released 2026-11-23, 8.1M parameters, open weights), run on CPU through the `liteparse` package. The model is a one-time download of about 58 to 75 MB cached under the user cache directory. Measured locally: the package installs on Python 3.14 and its wheel also supports Python 3.12 on the CI runner; the 5 real scans tested parsed in 2.2 to 4.4 s each on CPU, with Portuguese accents correct and tables preserved; some character noise on degraded pages (acceptable, because the next step only extracts fields); not suitable for handwriting. Licence: free for research and internal use and for organisations under US$2M revenue and funding. The same package can convert Office documents but needs LibreOffice, which is heavy in CI; a lighter option exists for .docx only.
 
+## Clarifications
+
+### Session 2026-12-01
+
+- Q: When is an OCR result (paid or local) "empty / too short" and therefore treated as a failure? → A: When its stripped text is shorter than the same 400-character threshold the library uses for embedded text (`MIN_PDF_TEXT_CHARS`), read from the library rather than copied; such a result counts as "paid OCR empty" or "local OCR empty" and moves to the next engine.
+- Q: How is a placeholder document detected? → A: By text only, never by file size: the embedded text is below the 400-character threshold and, after case-folding, accent removal and whitespace collapsing, contains the phrase "arquivo anexado no projeto". The check runs on the embedded text before any OCR or chat call.
+- Q: Which Office formats are in scope? → A: .docx only (including files whose content is a .docx under another extension, such as PJ_2855.pdf), read with a light pure-Python path, with no LibreOffice; `_meta.fonte_texto = "docx"`. Legacy .doc (OLE2 signature) and any other unreadable type are counted as "unsupported type" with the file name logged.
+- Q: How are the OCR order and the local OCR time bound configured? → A: By environment variables, in the same style as `MISTRAL_CHAT_MODEL`: `SIGPESQ_OCR_ORDER` = `mistral-first` (default) or `local-first`, and `SIGPESQ_LOCAL_OCR_TIMEOUT` = seconds per document (default 60). An unknown or invalid value logs one warning and uses the default. A local OCR run that hits the time bound is counted as "local OCR timeout".
+- Q: Should a paid OCR rate limit (HTTP 429) stop paid OCR calls for the rest of the batch? → A: Yes. The first 429 trips a per-run circuit breaker: the remaining scans in that run skip paid OCR and go straight to local OCR. This is logged once and counted per document as "paid OCR skipped (rate limited)". Other paid OCR errors do not trip the breaker, and the chat step is not affected.
+
 ## User Scenarios & Testing *(mandatory)*
 
 ### User Story 1 - Scanned project documents are extracted (Priority: P1)
@@ -43,7 +53,9 @@ When a project document has no usable embedded text and the paid OCR service fai
 2. **Given** an image-only PDF and a paid OCR service that returns an empty result, **When** the stage runs, **Then** the local OCR engine is used as well.
 3. **Given** a document with enough embedded text, **When** the stage runs, **Then** neither OCR engine is called (order stays: embedded text, then paid OCR, then local OCR).
 4. **Given** the paid OCR succeeds, **When** the stage runs, **Then** the local engine is not used.
-5. **Given** the operator sets the "prefer local OCR first" setting, **When** a scan is processed, **Then** the local engine runs first and the paid service is called only if the local engine fails or returns nothing.
+5. **Given** the operator sets `SIGPESQ_OCR_ORDER=local-first`, **When** a scan is processed, **Then** the local engine runs first and the paid service is called only if the local engine fails, times out, or returns an empty result.
+6. **Given** paid OCR answers HTTP 429 on the first scan of a batch, **When** the later scans are processed, **Then** paid OCR is not called again in that run. Each later scan goes straight to local OCR and is counted as "paid OCR skipped (rate limited)".
+7. **Given** paid OCR returns text shorter than the 400-character threshold, **When** the stage runs, **Then** the result is treated as empty and local OCR is used.
 
 ---
 
@@ -57,8 +69,8 @@ Each JSON records where its text really came from, and the run statistics count 
 
 **Acceptance Scenarios**:
 
-1. **Given** a document read from embedded text, from the paid OCR, from the local OCR, or from an Office file, **When** its JSON is written, **Then** `_meta.fonte_texto` holds `pdf-text`, `ocr`, `ocria-nano`, or the Office type respectively.
-2. **Given** a batch finished, **When** the statistics are printed, **Then** they show the number of documents per text source and per failure kind (paid OCR rate limit, paid OCR other error, local OCR unavailable, local OCR empty, chat step error, placeholder, unsupported type).
+1. **Given** a document read from embedded text, from the paid OCR, from the local OCR, or from an Office file, **When** its JSON is written, **Then** `_meta.fonte_texto` holds `pdf-text`, `ocr`, `ocria-nano`, or `docx` respectively.
+2. **Given** a batch finished, **When** the statistics are printed, **Then** they show the number of documents per text source and per failure kind (paid OCR rate limit, paid OCR skipped (rate limited), paid OCR other error, paid OCR empty, local OCR unavailable, local OCR empty, local OCR timeout, chat step error, unreadable PDF, placeholder, unsupported type).
 3. **Given** the paid OCR failed on every scan of a run but the local engine recovered them, **When** the statistics are read, **Then** the paid OCR failure count is visible and non-zero even though no document was lost.
 
 ---
@@ -73,7 +85,7 @@ Documents that only hold the "ARQUIVO ANEXADO NO PROJETO" placeholder text are r
 
 **Acceptance Scenarios**:
 
-1. **Given** a PDF whose only text is the placeholder phrase, **When** the stage runs, **Then** it is counted as a placeholder and not as an error.
+1. **Given** a PDF whose embedded text is below the 400-character threshold and contains the placeholder phrase (matched ignoring case, accents and spacing), **When** the stage runs, **Then** it is counted as a placeholder and not as an error, and no OCR or chat call is made.
 2. **Given** a real scan with little text that is not the placeholder phrase, **When** the stage runs, **Then** it goes through the OCR order, not the placeholder path.
 
 ---
@@ -88,9 +100,9 @@ The stage decides how to read each downloaded file from its content signature, n
 
 **Acceptance Scenarios**:
 
-1. **Given** a file named `.pdf` whose first bytes are the ZIP signature, **When** the stage runs, **Then** it is classified as an Office (.docx) document, not as a PDF.
-2. **Given** any `.doc` or `.docx` file in the raw folder, **When** the stage runs, **Then** it is no longer ignored: it is either extracted or counted as "unsupported type" with its file name logged.
-3. **Given** the Office conversion is enabled, **When** a .docx is processed, **Then** its text feeds the same chat extraction step and `_meta.fonte_texto` records the Office type.
+1. **Given** a file named `.pdf` whose first bytes are the ZIP signature, **When** the stage runs, **Then** it is classified as a .docx document, not as a PDF.
+2. **Given** a legacy `.doc` file (OLE2 signature) in the raw folder, **When** the stage runs, **Then** it is counted as "unsupported type" with its file name logged, not silently ignored.
+3. **Given** a .docx document (by content), **When** it is processed, **Then** its text is read without LibreOffice, feeds the same chat extraction step, and `_meta.fonte_texto` is `docx`.
 
 ---
 
@@ -126,10 +138,13 @@ Resumability, reuse of the stored archive of exports, and the existing cost rule
 ### Edge Cases
 
 - Local OCR returns text but the chat step fails: counted as a chat step error, not as an OCR failure, and retried on the next run (no JSON written).
-- Local OCR returns only a few characters of noise: treated as "empty" and counted as local OCR empty.
+- Local OCR returns only a few characters of noise (stripped text below the 400-character threshold): treated as "empty" and counted as local OCR empty.
 - A scan is handwritten: the engine returns poor text; the document may produce a JSON with empty fields or none, and is counted by outcome; handwriting is not a goal.
-- A PDF is encrypted or corrupt: counted as its own failure kind, not as OCR failure.
-- A very long scan (many pages): processing is bounded by a per-document time or page limit so one file cannot stall the weekly run.
+- A PDF is encrypted or corrupt: counted as "unreadable PDF", not as an OCR failure.
+- A very long scan (many pages): local OCR is stopped at `SIGPESQ_LOCAL_OCR_TIMEOUT` seconds (default 60) and counted as "local OCR timeout", so one file cannot stall the weekly run.
+- Paid OCR is rate limited (HTTP 429): the per-run circuit breaker opens, and the remaining scans skip paid OCR without paying its latency. The breaker resets on the next run.
+- A small PDF that has the placeholder phrase together with other real content above the 400-character threshold is not a placeholder: it is extracted from its embedded text.
+- `SIGPESQ_OCR_ORDER` or `SIGPESQ_LOCAL_OCR_TIMEOUT` holds an invalid value: one warning is logged and the default is used.
 - The model cache is corrupt or only partly downloaded: treated as "local OCR unavailable" with a log line, not a crash.
 - A file is named `.docx` but is a PDF: classified by content as PDF.
 
@@ -137,18 +152,19 @@ Resumability, reuse of the stored archive of exports, and the existing cost rule
 
 ### Functional Requirements
 
-- **FR-001**: The extraction stage MUST read a project document using this order: embedded text, then the paid OCR service, then the local OCR engine. The local engine MUST be used when the paid OCR fails for any reason (rate limit, any other error) or returns an empty result.
-- **FR-002**: A setting MUST let the operator prefer the local OCR engine first (paid service only on local failure). The default MUST keep the order of FR-001.
+- **FR-001**: The extraction stage MUST read a project document using this order: embedded text, then the paid OCR service, then the local OCR engine. The local engine MUST be used when the paid OCR fails for any reason (rate limit, any other error) or returns an empty result. An OCR result is "empty" when its stripped text is shorter than the library's `MIN_PDF_TEXT_CHARS` (400), read from the library and not copied.
+- **FR-002**: The environment variable `SIGPESQ_OCR_ORDER` MUST accept `mistral-first` (default, the order of FR-001) or `local-first` (local engine first, paid service only when the local engine fails, times out, or returns an empty result). An unknown value MUST log one warning and use the default.
+- **FR-002a**: After the first paid OCR rate-limit response (HTTP 429) in a run, the stage MUST stop calling paid OCR for the rest of that run (circuit breaker). It MUST log this once and count each scan that skips paid OCR as "paid OCR skipped (rate limited)". Other paid OCR errors MUST NOT trip the breaker, and the chat step MUST NOT be affected.
 - **FR-003**: The external extraction library MUST NOT be edited; the change MUST be made by adapting it inside this repository.
-- **FR-004**: Each JSON MUST record the real text source in `_meta.fonte_texto`, with distinct values for embedded text (`pdf-text`), paid OCR (`ocr`), local OCR (`ocria-nano`), and each supported Office type.
-- **FR-005**: The run statistics MUST count documents per text source and per failure kind, with at least: paid OCR rate limit, paid OCR other error, local OCR unavailable, local OCR empty, chat step error, placeholder, unsupported type, and already extracted.
+- **FR-004**: Each JSON MUST record the real text source in `_meta.fonte_texto`, with distinct values for embedded text (`pdf-text`), paid OCR (`ocr`), local OCR (`ocria-nano`), and .docx (`docx`).
+- **FR-005**: The run statistics MUST count documents per text source and per failure kind, with at least: paid OCR rate limit, paid OCR skipped (rate limited), paid OCR other error, paid OCR empty, local OCR unavailable, local OCR empty, local OCR timeout, chat step error, unreadable PDF, placeholder, unsupported type, and already extracted.
 - **FR-006**: A paid OCR failure MUST be visible in the statistics and the log even when the local engine recovers the document.
-- **FR-007**: The stage MUST recognise placeholder documents (only the text "ARQUIVO ANEXADO NO PROJETO") and report them as a distinct outcome, without calling any OCR or chat service and without counting them as errors.
+- **FR-007**: The stage MUST recognise placeholder documents and report them as a distinct outcome, without calling any OCR or chat service and without counting them as errors. A document is a placeholder when its embedded text is below the 400-character threshold and, after case-folding, accent removal and whitespace collapsing, contains "arquivo anexado no projeto". File size MUST NOT be used.
 - **FR-008**: The stage MUST classify each downloaded file by its content signature, not its extension, and MUST NOT silently ignore any file in the raw folder: each is extracted or counted by outcome with its file name logged.
-- **FR-009**: Office documents (.doc, .docx) MUST be brought into scope when a light, CI-friendly conversion exists. Which formats are supported is decided in planning; unsupported ones MUST be reported as "unsupported type".
+- **FR-009**: Documents whose content is .docx (ZIP signature with a Word document inside), whatever their extension, MUST be extracted through a light pure-Python text read with no LibreOffice, recording `_meta.fonte_texto = "docx"`. Legacy .doc (OLE2 signature) and any other type the stage cannot read MUST be counted as "unsupported type" with the file name logged.
 - **FR-010**: The weekly workflow MUST install the local OCR dependency and cache the model between runs.
 - **FR-011**: A missing dependency, missing model, or load failure of the local engine MUST degrade gracefully: log once, skip the fallback, continue the phase, and never change the weekly run's overall result.
-- **FR-012**: Local OCR work for one document MUST be bounded in time so that one file cannot stall the run.
+- **FR-012**: Local OCR work for one document MUST stop after `SIGPESQ_LOCAL_OCR_TIMEOUT` seconds (default 60; an invalid value logs one warning and uses the default). A document that hits the bound MUST be counted as "local OCR timeout" and the stage MUST continue with the next document.
 - **FR-013**: Existing behaviour MUST remain: documents with an existing JSON (including those restored from the exports archive) are skipped, and no extra paid calls are made for documents already handled.
 - **FR-014**: OCR text MUST be used only as input to the existing chat extraction step; only schema fields and `_meta` are written to exports. The spec and plan MUST note that scans may contain personal data (for example registration forms with CPF and address).
 - **FR-015**: Automated tests MUST NOT call the network or require the OCR model; the OCR engines MUST be replaceable by test doubles.
@@ -157,7 +173,7 @@ Resumability, reuse of the stored archive of exports, and the existing cost rule
 ### Key Entities
 
 - **Project document**: a downloaded file for one project (`PJ_<code>`), with a real type (PDF with text, PDF scan, placeholder, Office, other) that is detected from content.
-- **Text source**: where the text fed to the extraction came from: embedded text, paid OCR, local OCR, or Office conversion; stored in `_meta.fonte_texto`.
+- **Text source**: where the text fed to the extraction came from: embedded text (`pdf-text`), paid OCR (`ocr`), local OCR (`ocria-nano`), or .docx text (`docx`); stored in `_meta.fonte_texto`.
 - **Extraction outcome**: the result per document: extracted (with its text source), already extracted, placeholder, unsupported type, or failed (with a failure kind).
 - **Run statistics**: counts of documents per text source and per outcome or failure kind, printed at the end of the stage.
 
@@ -169,9 +185,9 @@ Resumability, reuse of the stored archive of exports, and the existing cost rule
 - **SC-002**: The 15 placeholder documents are reported as placeholders and contribute 0 to the error count.
 - **SC-003**: After a run, 100% of JSONs carry a text source value, and the statistics add up to the total number of files in the raw folder (no file is unaccounted for).
 - **SC-004**: A total paid OCR outage is visible in a single glance at the run summary (a non-zero paid OCR failure count), not hidden in a generic error count.
-- **SC-005**: PJ_2855 is classified as an Office document, and no `.doc` or `.docx` file is silently ignored.
+- **SC-005**: PJ_2855 and the three .docx files (PJ_6422, PJ_9209, PJ_9210) are extracted with `fonte_texto = "docx"`. The two .doc files (PJ_4712, PJ_5340) are counted as "unsupported type", and no file is silently ignored.
 - **SC-006**: A weekly run with the local OCR dependency removed still finishes with the same overall result as today; with it installed, a second run restores the model from cache instead of downloading it.
-- **SC-007**: The local OCR adds at most about 5 s per scanned document on a CPU-only runner and does not change processing time for text documents.
+- **SC-007**: The local OCR adds at most about 5 s per scanned document on a CPU-only runner and never more than `SIGPESQ_LOCAL_OCR_TIMEOUT` (60 s by default). It does not change processing time for text documents. After a paid OCR 429, later scans in the same run spend no time on paid OCR.
 - **SC-008**: The automated test suite for this feature passes with no network access and without the OCR model installed.
 
 ## Assumptions
@@ -179,7 +195,7 @@ Resumability, reuse of the stored archive of exports, and the existing cost rule
 - The local OCR engine is OCRia-nano-1 through the `liteparse` package; its licence (free for research and internal use, and for organisations under US$2M revenue and funding) is accepted for this project.
 - The paid OCR outage is on the provider side or the key's plan; fixing it is not part of this feature, but the fallback must work whether it is fixed or not.
 - Handwritten documents are out of scope; some character noise on degraded scans is acceptable because the next step only extracts fields.
-- Office support is decided in planning: a lightweight .docx path is preferred; .doc conversion needing heavy tools (such as LibreOffice) is likely out of scope for CI and would be reported as "unsupported type".
+- Office support covers .docx only, through a light pure-Python read. Legacy .doc would need heavy tools such as LibreOffice, so it is out of scope and reported as "unsupported type".
 - The placeholder download defect is a separate backlog item; only its reporting is in scope.
 - The extraction stage stays non-critical in the weekly workflow (as defined by earlier specs), so an OCR problem never fails the run.
 - The 400-character threshold for "no usable embedded text" stays as defined by the external library.
