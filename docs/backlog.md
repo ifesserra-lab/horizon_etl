@@ -763,3 +763,13 @@ these differences remain, none of them in a field the merge decides:
   (28 characters), so the download picks the wrong control on the portal and the
   real attachment is never fetched. Spec 045 reports them as the `placeholder`
   outcome (not an error) but does not fix the download (FR-016). Status: Open.
+- **TD-067 — Project documents that are not proposals create or enrich initiatives**:
+  238 of the 329 downloaded SigPesq documents belong to projects missing from the
+  project spreadsheet (it holds only codes 6903-9861), so they match by title alone.
+  When the attachment is not the proposal (an agreement, an enrolment form, a
+  letter), `enrich_projects` either writes unrelated content into an initiative or
+  creates a project that does not exist: PJ_3636, an RNP/UFES/FEST cooperation
+  agreement, became initiative 15654 on 2026-12-01. Today the only guard is the
+  hand-kept `NOT_A_PROPOSAL_CODES` list in `src/core/logic/project_enrichment.py`.
+  A structural fix would classify the document type during extraction and only
+  ingest proposals. Status: Open.

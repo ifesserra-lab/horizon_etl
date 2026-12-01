@@ -498,3 +498,24 @@ def test_creating_document_matched_by_code_records_the_code():
     )
 
     assert payload["match_strategy"] == "sigpesq_project_code"
+
+
+# ------------------------------------------- documents that are not proposals
+def test_drop_not_a_proposal_removes_listed_codes():
+    from src.core.logic.project_enrichment import drop_not_a_proposal
+
+    docs = [("a", {"codigo": "PJ 3636"}), ("b", {"codigo": "PJ 9194"}), ("c", {})]
+    kept, dropped = drop_not_a_proposal(docs, {"3636": "agreement"})
+    assert [path for path, _ in kept] == ["b", "c"]
+    assert dropped == 1
+
+
+def test_pj_3636_is_excluded_by_default():
+    from src.core.logic.project_enrichment import (
+        NOT_A_PROPOSAL_CODES,
+        drop_not_a_proposal,
+    )
+
+    assert "3636" in NOT_A_PROPOSAL_CODES
+    kept, dropped = drop_not_a_proposal([("a", {"codigo": "PJ 3636"})])
+    assert kept == [] and dropped == 1

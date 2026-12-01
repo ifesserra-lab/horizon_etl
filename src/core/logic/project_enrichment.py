@@ -24,6 +24,20 @@ FUZZY_THRESHOLD = 90.0
 NEW_FROM_DOCUMENT = "new_from_document"
 STRATEGY_PRIORITY = {"sigpesq_project_code": 0, "title_exact": 1, "title_fuzzy": 2}
 
+# SigPesq documents whose attachment is NOT the project proposal, checked by
+# hand. Such a document neither enriches nor creates an initiative: its title
+# and text describe something else, so a match would write wrong content and a
+# miss would create a project that does not exist. Code -> why it is excluded.
+# Most of these are old projects (codes below the project spreadsheet's range),
+# so only the document's own title is available to match on.
+NOT_A_PROPOSAL_CODES = {
+    # Initiative 15654 was created from it on 2026-12-01 and removed by hand.
+    # The subject matches Lattes initiative 3142 (PoP-ES operation), but the
+    # agreement adds nothing true about that project (signatories of other
+    # institutions as "team").
+    "3636": "RNP/UFES/FEST cooperation agreement, not the project proposal",
+}
+
 # Origin is HISTORY: how this initiative came to exist. It never changes.
 # match_strategy is about the CURRENT run and legitimately changes every time.
 # Deriving one from the other is what made the review flag evaporate: an
@@ -83,6 +97,25 @@ def normalize_project_code(value: Any) -> str:
         return ""
     match = re.search(r"\d+", str(value))
     return match.group(0) if match else ""
+
+
+def drop_not_a_proposal(docs, excluded=None):
+    """Removes the documents listed in ``NOT_A_PROPOSAL_CODES``.
+
+    Returns ``(kept, dropped_count)``; each dropped document is logged with
+    its reason.
+    """
+    excluded = NOT_A_PROPOSAL_CODES if excluded is None else excluded
+    kept = []
+    dropped = 0
+    for path, pj in docs:
+        code = normalize_project_code(pj.get("codigo"))
+        if code and code in excluded:
+            logger.info(f"[skip] documento {code} não é a proposta: {excluded[code]}")
+            dropped += 1
+            continue
+        kept.append((path, pj))
+    return kept, dropped
 
 
 def compose_description(pj: Dict[str, Any]) -> Optional[str]:
@@ -589,6 +622,7 @@ class ProjectEnrichmentLoader:
         descriptions = self._load_current_descriptions()
         current_enrichment = self._load_current_enrichment()
         docs = self._read_documents(pj_dir)
+        docs, not_a_proposal = drop_not_a_proposal(docs)
         logger.info(
             f"{len(docs)} documents | {len(code_index)} approved-by-code | "
             f"{len(rejected_codes)} rejected-by-code | "
@@ -611,6 +645,7 @@ class ProjectEnrichmentLoader:
             "by_title_fuzzy": 0,
             "skipped_no_match": sum(1 for c in candidates if c.match is None),
             "skipped_collision": collisions,
+            "skipped_not_a_proposal": not_a_proposal,
             "errors": 0,
         }
 
