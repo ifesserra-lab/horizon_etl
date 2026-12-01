@@ -15,6 +15,9 @@ Executar semanalmente um `make weekly-flows`, garantindo:
 - ingestao das fontes SigPesq, Lattes e CNPq
 - download SigPesq com um unico login no portal
 - extracao dos documentos de projeto SigPesq (PDF + Mistral) via `extract_project_files`
+  (PDFs escaneados: OCR pago e, se falhar, OCR local OCRia-nano via liteparse; ordem em
+  `SIGPESQ_OCR_ORDER`; modelo no cache `liteparse-ocria-nano-1.0.0`, `make ocr-model`;
+  sem o modelo a fase degrada e conta "local OCR unavailable", sem falhar a execucao)
 - exportacao dos dados canonicos, marts e grafo de relacionamentos
 - escrita do relatorio `data/reports/weekly_pipeline_run.json`
 - publicacao dos artefatos gerados (artifact de 30 dias)
