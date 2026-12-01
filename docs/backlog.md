@@ -758,7 +758,7 @@ these differences remain, none of them in a field the merge decides:
   possible heuristics (length, connectors) can reject real names. Status: Open.
 - **TD-063 — "Curso sem orientador" stored as a person**: person 11985. It is
   not an exact no-advisor value, so `is_no_advisor` keeps it. Status: Open.
-- **TD-064 — SigPesq download saves a placeholder instead of the project file**:
+- **TD-066 — SigPesq download saves a placeholder instead of the project file**:
   15 of the downloaded project documents hold only "ARQUIVO ANEXADO NO PROJETO"
   (28 characters), so the download picks the wrong control on the portal and the
   real attachment is never fetched. Spec 045 reports them as the `placeholder`
